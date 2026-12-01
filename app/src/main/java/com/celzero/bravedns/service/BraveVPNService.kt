@@ -73,6 +73,8 @@ import com.celzero.bravedns.database.ConnectionTracker
 import com.celzero.bravedns.database.ConnectionTrackerRepository
 import com.celzero.bravedns.database.ConsoleLog
 import com.celzero.bravedns.database.CountryConfig
+import com.celzero.bravedns.database.DnsCryptEndpoint
+import com.celzero.bravedns.database.ProxyEndpoint
 import com.celzero.bravedns.database.EventSource
 import com.celzero.bravedns.database.EventType
 import com.celzero.bravedns.database.RefreshDatabase
@@ -2506,6 +2508,10 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         return vpnAdapter?.hasTunnel() == true
     }
 
+    fun isRootTunActive(): Boolean {
+        return rootTunActive
+    }
+
     suspend fun refreshResolvers() {
         Logger.i(LOG_TAG_VPN, "refresh resolvers")
         vpnAdapter?.refreshResolvers()
@@ -3557,10 +3563,15 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
             return null
         }
 
+        // Include DNSCrypt and proxy server IPs in routes so their traffic goes through root tun
+        val dnscryptIps = getDnscryptServerIps()
+        val proxyIps = getProxyServerIps()
+        val allRoutes = builderRoute.toList() + dnscryptIps + proxyIps
+
         val spec =
             RootTunManager.TunSpec(
                 addresses = builderAddress.toList(),
-                routes = builderRoute.toList(),
+                routes = allRoutes,
                 systemDns = systemDnsServers(),
                 mtu = mtu,
                 selfUid = Process.myUid(),
@@ -3625,6 +3636,104 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
                         .getOrDefault(false)
             }
             ?: emptyList()
+    }
+
+    /**
+     * Resolves the DNSCrypt server hostname to IP addresses using the system DNS.
+     * This is needed for root mode so the DNSCrypt server IPs are routed through the root tun.
+     */
+    private suspend fun getDnscryptServerIps(): List<String> {
+        val dnsType = appConfig.getDnsType()
+        if (dnsType != AppConfig.DnsType.DNSCRYPT) return emptyList()
+
+        val dc = appConfig.getConnectedDnscryptServer()
+        if (dc == null || dc.dnsCryptURL.isEmpty()) {
+            Logger.w(LOG_TAG_VPN, "DNSCrypt server not configured")
+            return emptyList()
+        }
+
+        // Extract hostname from dnscrypt URL (format: sdns://... or hostname:port)
+        val url = dc.dnsCryptURL
+        val hostname = if (url.contains("://")) {
+            // Parse sdns:// or similar URLs
+            try {
+                val uri = android.net.Uri.parse(url)
+                uri.host ?: return emptyList()
+            } catch (e: Exception) {
+                Logger.w(LOG_TAG_VPN, "Failed to parse DNSCrypt URL: $url")
+                return emptyList()
+            }
+        } else {
+            // Assume hostname:port format
+            url.takeBeforeLast(":").also { h ->
+                if (h == url) return emptyList() // no port separator
+            }
+        }
+
+        // Resolve hostname to IPs using system DNS (before tunnel is up)
+        return try {
+            val addresses = InetAddress.getAllByName(hostname)
+            addresses.map { it.hostAddress }.distinct()
+        } catch (e: Exception) {
+            Logger.w(LOG_TAG_VPN, "Failed to resolve DNSCrypt hostname $hostname: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
+     * Gets proxy server IPs (HTTP/SOCKS5/ORBOT) and resolves hostnames to IPs.
+     * This is needed for root mode so proxy traffic goes through the root tun.
+     */
+    private suspend fun getProxyServerIps(): List<String> {
+        val tunProxyMode = appConfig.getTunProxyMode()
+        val proxyType = AppConfig.ProxyType.of(appConfig.getProxyType())
+
+        // Check if we have a user-configured proxy (not WireGuard/RPN)
+        val hasCustomProxy = when {
+            tunProxyMode.isTunProxyHttps() -> proxyType.isProxyTypeHasHttp()
+            tunProxyMode.isTunProxySocks5() -> proxyType.isSocks5Enabled()
+            tunProxyMode.isTunProxyOrbot() -> true // Orbot can be HTTP or SOCKS5
+            else -> false
+        }
+
+        if (!hasCustomProxy) return emptyList()
+
+        val endpoints = mutableListOf<ProxyEndpoint?>()
+
+        when (tunProxyMode) {
+            AppConfig.TunProxyMode.HTTPS -> {
+                endpoints.add(appConfig.getHttpProxyDetails())
+            }
+            AppConfig.TunProxyMode.SOCKS5 -> {
+                endpoints.add(appConfig.getSocks5ProxyDetails())
+            }
+            AppConfig.TunProxyMode.ORBOT -> {
+                endpoints.add(appConfig.getConnectedOrbotProxy())
+            }
+        }
+
+        val ips = mutableListOf<String>()
+        for (endpoint in endpoints) {
+            if (endpoint == null) continue
+            val proxyIP = endpoint.proxyIP ?: continue
+            // proxyIP can be comma-separated hostnames/IPs
+            val hosts = proxyIP.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            for (host in hosts) {
+                // Check if it's already an IP address
+                if (runCatching { InetAddress.getByName(host) }.getOrNull()?.let { it.hostAddress } != null) {
+                    ips.add(host)
+                } else {
+                    // It's a hostname, resolve it
+                    try {
+                        val addresses = InetAddress.getAllByName(host)
+                        ips.addAll(addresses.map { it.hostAddress })
+                    } catch (e: Exception) {
+                        Logger.w(LOG_TAG_VPN, "Failed to resolve proxy hostname $host: ${e.message}")
+                    }
+                }
+            }
+        }
+        return ips.distinct()
     }
 
     private fun uidsOf(pkgs: Set<String>): Set<Int> {

@@ -181,7 +181,7 @@ object VpnController : KoinComponent {
     }
 
     fun hasTunnel(): Boolean {
-        return rvpn?.hasTunnel() == true
+        return rvpn?.hasTunnel() == true || rvpn?.isRootTunActive() == true
     }
 
     fun isAppPaused(): Boolean {

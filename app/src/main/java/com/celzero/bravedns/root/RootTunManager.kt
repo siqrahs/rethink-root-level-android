@@ -88,6 +88,63 @@ class RootTunManager(
     fun lastError(): String? = lastError
 
     /**
+     * Verifies the root tun is actually connected and routing traffic.
+     * Checks: interface UP, addresses present, routing table 50 populated,
+     * fwmark rule installed, mangle chain hooked.
+     */
+    suspend fun verifyConnectivity(): Boolean = withContext(Dispatchers.IO) {
+        if (held == null) return false
+
+        // 1. Check interface is UP and has addresses
+        val ifaceCheck = runner.run("ip -br addr show ${RootTunPlanner.IFACE} | grep -E 'UP.*10\\.|UP.*fd'", asRoot = true, timeoutMs = 5_000)
+        if (!ifaceCheck.ok || ifaceCheck.out.trim().isEmpty()) {
+            Logger.w(TAG, "verify: interface not UP or no addresses: ${ifaceCheck.out} ${ifaceCheck.err}")
+            return false
+        }
+
+        // 2. Check routing table 50 has routes
+        val tableCheck = runner.run("ip route show table 50 | grep -c '^'", asRoot = true, timeoutMs = 5_000)
+        if (!tableCheck.ok || tableCheck.out.trim().toIntOrNull() == 0) {
+            Logger.w(TAG, "verify: table 50 empty: ${tableCheck.out}")
+            return false
+        }
+
+        // 3. Check fwmark rule exists
+        val ruleCheck = runner.run("ip rule show | grep 'fwmark 0xf0000000/0xf0000000 lookup 50'", asRoot = true, timeoutMs = 5_000)
+        if (!ruleCheck.ok || ruleCheck.out.trim().isEmpty()) {
+            Logger.w(TAG, "verify: fwmark rule missing: ${ruleCheck.out}")
+            return false
+        }
+
+        // 4. Check mangle chain hooked
+        val mangleCheck = runner.run("iptables -w -t mangle -L OUTPUT | grep -q RETHINK_MARK && echo ok", asRoot = true, timeoutMs = 5_000)
+        if (!mangleCheck.ok || !mangleCheck.out.contains("ok")) {
+            Logger.w(TAG, "verify: mangle chain not hooked: ${mangleCheck.out}")
+            return false
+        }
+
+        // 5. Optional: test actual connectivity via DNS query through tunnel
+        // (commented out by default to avoid overhead; can be enabled for deep health check)
+        // val dnsTest = runner.run("timeout 3 dig @10.111.222.3 google.com A +short 2>/dev/null | head -1", asRoot = true, timeoutMs = 5_000)
+        // if (!dnsTest.ok || dnsTest.out.trim().isEmpty()) {
+        //     Logger.w(TAG, "verify: DNS test failed")
+        //     return false
+        // }
+
+        return true
+    }
+
+    /**
+     * Lightweight check - just verifies interface is UP and has our addresses.
+     * Faster than verifyConnectivity(), suitable for frequent polling.
+     */
+    suspend fun quickHealthCheck(): Boolean = withContext(Dispatchers.IO) {
+        if (held == null) return false
+        val check = runner.run("ip -br addr show ${RootTunPlanner.IFACE} | grep -E 'UP'", asRoot = true, timeoutMs = 3_000)
+        return check.ok && check.out.trim().isNotEmpty()
+    }
+
+    /**
      * Returns a descriptor for the root tun, creating and configuring it on first use,
      * or null when root is unavailable for any reason.
      */

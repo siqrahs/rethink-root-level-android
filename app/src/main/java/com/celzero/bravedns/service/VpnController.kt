@@ -39,6 +39,11 @@ import com.celzero.firestack.backend.RouterStats
 import com.celzero.firestack.backend.RpnEntitlement
 import com.celzero.firestack.backend.RpnServers
 import com.celzero.firestack.intra.Controller
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import java.net.Socket
@@ -55,6 +60,12 @@ object VpnController : KoinComponent {
 
     @Volatile private var vpnStartElapsedTime: Long = SystemClock.elapsedRealtime()
 
+    // Cached root tun connectivity state (updated by background verification)
+    @Volatile private var rootTunVerified: Boolean = false
+    @Volatile private var lastRootTunCheck: Long = 0
+    private const val ROOT_TUN_CHECK_INTERVAL_MS = 30_000L // 30 seconds
+    private var rootTunCheckJob: Job? = null
+
     // FIXME: Publish VpnState through this live-data to relieve direct access
     // into VpnController's state(), isOn(), hasTunnel() etc.
     var connectionStatus: MutableLiveData<BraveVPNService.State?> = MutableLiveData()
@@ -65,12 +76,14 @@ object VpnController : KoinComponent {
 
         // store app start time, used in HomeScreenBottomSheet
         vpnStartElapsedTime = SystemClock.elapsedRealtime()
+        startRootTunVerification()
     }
 
     fun onVpnDestroyed() {
         rvpn = null
         states = null
         vpnStartElapsedTime = SystemClock.elapsedRealtime()
+        stopRootTunVerification()
     }
 
     fun uptimeMs(): Long {
@@ -89,9 +102,20 @@ object VpnController : KoinComponent {
         when (state) {
             null -> {
                 updateState(null)
+                rootTunVerified = false
             }
             BraveVPNService.State.NEW -> {
                 updateState(state)
+                // Initial verification for root mode
+                if (rvpn?.isRootTunActive() == true) {
+                    CoroutineScope(Dispatchers.IO).launch {
+                        rootTunVerified = rvpn?.quickRootTunHealthCheck() == true
+                        lastRootTunCheck = SystemClock.elapsedRealtime()
+                        if (!rootTunVerified) {
+                            Logger.w(LOG_TAG_VPN, "Root tun initial health check failed")
+                        }
+                    }
+                }
             }
             else -> {
                 // do not update if in paused-state unless state is new / null
@@ -181,7 +205,45 @@ object VpnController : KoinComponent {
     }
 
     fun hasTunnel(): Boolean {
-        return rvpn?.hasTunnel() == true || rvpn?.isRootTunActive() == true
+        val vpnTunnel = rvpn?.hasTunnel() == true
+        val rootTunnel = rvpn?.isRootTunActive() == true && rootTunVerified
+        return vpnTunnel || rootTunnel
+    }
+
+    /** Starts background verification of root tun connectivity. */
+    private fun startRootTunVerification() {
+        stopRootTunVerification()
+        rootTunCheckJob = CoroutineScope(Dispatchers.IO).launch {
+            while (isActive) {
+                delay(ROOT_TUN_CHECK_INTERVAL_MS)
+                try {
+                    val verified = rvpn?.verifyRootTunConnectivity() == true
+                    rootTunVerified = verified
+                    lastRootTunCheck = SystemClock.elapsedRealtime()
+                    if (!verified) {
+                        Logger.w(LOG_TAG_VPN, "Root tun verification failed - marking as disconnected")
+                        // Trigger UI update
+                        rvpn?.let { VpnController.onConnectionStateChanged(BraveVPNService.State.DISCONNECTED) }
+                    }
+                } catch (e: Exception) {
+                    Logger.w(LOG_TAG_VPN, "Root tun verification error: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun stopRootTunVerification() {
+        rootTunCheckJob?.cancel()
+        rootTunCheckJob = null
+        rootTunVerified = false
+    }
+
+    /** Forces an immediate root tun connectivity check. */
+    suspend fun forceRootTunCheck(): Boolean {
+        val verified = rvpn?.verifyRootTunConnectivity() == true
+        rootTunVerified = verified
+        lastRootTunCheck = SystemClock.elapsedRealtime()
+        return verified
     }
 
     fun isAppPaused(): Boolean {

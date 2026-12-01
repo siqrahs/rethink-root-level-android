@@ -2512,6 +2512,30 @@ class BraveVPNService : VpnService(), ConnectionMonitor.NetworkListener, Network
         return rootTunActive
     }
 
+    /**
+     * Verifies root tun is fully connected and routing (deep check).
+     * Checks interface, routes, rules, and mangle chain.
+     */
+    suspend fun verifyRootTunConnectivity(): Boolean {
+        return if (rootTunActive && rootTunManager.isUp()) {
+            rootTunManager.verifyConnectivity()
+        } else {
+            false
+        }
+    }
+
+    /**
+     * Quick health check for root tun (interface UP only).
+     * Lightweight, suitable for frequent polling.
+     */
+    suspend fun quickRootTunHealthCheck(): Boolean {
+        return if (rootTunActive && rootTunManager.isUp()) {
+            rootTunManager.quickHealthCheck()
+        } else {
+            false
+        }
+    }
+
     suspend fun refreshResolvers() {
         Logger.i(LOG_TAG_VPN, "refresh resolvers")
         vpnAdapter?.refreshResolvers()
